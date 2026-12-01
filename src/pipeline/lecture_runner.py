@@ -217,15 +217,30 @@ class LectureRunner:
             self._ppt.prefetch_and_ocr(self._client, next_course, next_sub)
 
         # ── Phase F — bucketed-prompt LLM summary ──────────────────────
-        if not transcript.strip():
-            self._reporter.info("    Empty transcript, skipping summary.")
-            self._release_audio(sub_id)
-            self._db.mark_processed(sub_id)
-            self._db.clear_error(sub_id)
-            return None
+        # A dead audio track does not mean the lecture is lost: the slides are
+        # usually complete (iCourse's capture keeps uploading them even when
+        # the microphone feed is broken).  For a maths course the slides carry
+        # most of the content, so fall back to a PPT-only summary instead of
+        # throwing the lecture away.  Only give up when there is nothing at all.
+        no_audio = not transcript.strip()
+        if no_audio:
+            kept_pages = self._db.get_done_ppt_pages(sub_id)
+            if not kept_pages:
+                self._reporter.info(
+                    "    No audio and no PPT pages, skipping summary."
+                )
+                self._release_audio(sub_id)
+                self._db.mark_processed(sub_id)
+                self._db.clear_error(sub_id)
+                return None
+            self._reporter.info(
+                f"    No audio — falling back to PPT-only summary "
+                f"({len(kept_pages)} page(s) of OCR text)"
+            )
 
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments,
+            no_audio=no_audio,
         )
         if summary is None:
             self._release_audio(sub_id)
@@ -525,12 +540,20 @@ class LectureRunner:
             pass
 
     def _summarize(self, sub_id: str, course_title: str, transcript: str,
-                   transcript_segments: list[dict] | None) -> Optional[str]:
+                   transcript_segments: list[dict] | None,
+                   no_audio: bool = False) -> Optional[str]:
         try:
             kept_pages = self._db.get_done_ppt_pages(sub_id)
             prompt_text, mode = bucketer.assemble(
                 transcript, transcript_segments, kept_pages,
             )
+            if no_audio:
+                prompt_text = (
+                    "【重要】本次录播的音频轨是空的，下面**只有 PPT 的文字识别结果**，"
+                    "没有任何课堂讲解。请只依据 PPT 内容整理笔记，"
+                    "不要编造老师说过的话、例题讲解、口头补充或课堂通知。"
+                    "如果某一页只有标题没有实质内容，就如实说明。\n\n"
+                ) + prompt_text
             self._reporter.info(
                 f"    [Time] Generating summary at "
                 f"{time.strftime('%H:%M:%S')}"
