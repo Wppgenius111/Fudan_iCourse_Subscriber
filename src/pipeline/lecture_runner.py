@@ -40,6 +40,7 @@ threads pick up refreshed cookies through the shared ``ICourseClient``.
 
 from __future__ import annotations
 
+import os
 import time
 from typing import TYPE_CHECKING, Optional
 
@@ -467,6 +468,59 @@ class LectureRunner:
             )
             for ln in keep[:12]:
                 self._reporter.info(f"      | {ln}")
+        except Exception:
+            pass
+        self._dump_audio_level(sub_id, handle)
+
+    def _dump_audio_level(self, sub_id: str, handle) -> None:
+        """Diagnostic only: measure the decoded PCM level.
+
+        "Silent" today means "the VAD found no speech", which conflates two
+        very different situations: a track that is digitally empty at the
+        source, and a track that merely carries very quiet audio that the
+        VAD threshold rejects.  Sampling the decoded PCM tells them apart —
+        a peak near -inf dBFS is a dead track (nothing we can fix), while a
+        peak around -30 dBFS means there *is* signal and the thing to look
+        at is the VAD threshold or a loudness normalisation pass.
+        """
+        try:
+            import numpy as np
+
+            path = getattr(handle, "path", "") or ""
+            if not path or not os.path.isfile(path):
+                return
+            size = os.path.getsize(path)
+            frame = 4  # f32le mono
+            if size < 16000 * frame * 5:
+                return
+            peak, sumsq, total = 0.0, 0.0, 0
+            with open(path, "rb") as f:
+                for frac in (0.1, 0.5, 0.9):
+                    f.seek(int(size * frac) // frame * frame)
+                    buf = f.read(16000 * frame * 20)  # 20 s
+                    if not buf:
+                        continue
+                    a = np.frombuffer(buf, dtype="<f4")
+                    if a.size == 0:
+                        continue
+                    peak = max(peak, float(np.abs(a).max()))
+                    sumsq += float(np.square(a.astype("f8")).sum())
+                    total += a.size
+            if total == 0:
+                return
+
+            def to_db(x: float) -> float:
+                return 20.0 * float(np.log10(x)) if x > 0 else -999.0
+
+            rms = (sumsq / total) ** 0.5
+            if to_db(peak) < -60:
+                verdict = "dead track — 源文件就是静音，改代码也没用"
+            else:
+                verdict = "has signal — 有声音，问题在 VAD 阈值/增益"
+            self._reporter.info(
+                f"    [AudioLevel] {sub_id}: peak={to_db(peak):.1f} dBFS, "
+                f"rms={to_db(rms):.1f} dBFS — {verdict}"
+            )
         except Exception:
             pass
 
