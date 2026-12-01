@@ -200,6 +200,28 @@ class LectureRunner:
             # would leave the pages 'pending' forever and force the retry run
             # to redo download + dedup from scratch.
             ppt_handle.drain()
+
+            # A dead audio track is not the same as a lost lecture: iCourse
+            # keeps uploading the slides even when the microphone feed is
+            # broken.  Measured on 矩阵与张量分析, every candidate from 10-13
+            # onwards sat at RMS -66 dBFS while all the PPTs were intact — so
+            # summarise from the slides instead of throwing the lecture away.
+            if silent is not None:
+                kept_pages = self._db.get_done_ppt_pages(sub_id)
+                if kept_pages:
+                    self._reporter.info(
+                        f"    No audio — falling back to PPT-only summary "
+                        f"({len(kept_pages)} page(s) of OCR text)"
+                    )
+                    try:
+                        summary = self._summarize(
+                            sub_id, course_title, "", None, no_audio=True,
+                        )
+                    except Exception:  # noqa: BLE001 - keep the run going
+                        summary = None
+                    if summary is not None:
+                        self._db.clear_error(sub_id)
+                        return summary
             return None
 
         # ── Phase E — drain remaining OCR work ─────────────────────────
